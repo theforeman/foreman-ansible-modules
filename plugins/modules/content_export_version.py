@@ -50,7 +50,7 @@ options:
     required: false
     type: bool
 notes:
-  - Please also refer to content_export_info module examples to learn how to generate metadata.json which you will need when importing.
+  - Refer to the content_export_info module examples for instructions on generating the required metadata.json file for importing content.
 extends_documentation_fragment:
   - theforeman.foreman.foreman
   - theforeman.foreman.foreman.organization
