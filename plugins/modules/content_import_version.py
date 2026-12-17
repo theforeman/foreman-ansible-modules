@@ -28,8 +28,6 @@ description:
     - Import a content view version.
 author:
     - "Partha Aji (@parthaa)"
-notes:
-  - Refer to the M(theforeman.foreman.content_export_info) module examples for instructions on generating the required metadata.json file for importing content.
 extends_documentation_fragment:
   - theforeman.foreman.foreman
   - theforeman.foreman.foreman.organization

@@ -444,6 +444,8 @@ options:
       - Export history identifier used for incremental export. If not provided the most recent export history will be used.
     required: false
     type: int
+notes:
+  - Refer to the M(theforeman.foreman.content_export_info) module examples for instructions on generating the required metadata.json file for importing content.
 '''
 
     KATELLOIMPORT = '''
@@ -461,4 +463,6 @@ options:
     description:
       - Location of the metadata.json file. Not required if the metadata has been already provided via the other parameter.
     type: str
+notes:
+  - Refer to the M(theforeman.foreman.content_export_info) module examples for instructions on generating the required metadata.json file for importing content.
 '''
