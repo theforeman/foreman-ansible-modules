@@ -1047,6 +1047,11 @@ class ForemanAnsibleModule(AnsibleModule):
 
         updated_entity = None
 
+        # Katello nests content_source on the host content facet. Hoist it before
+        # the diff so an unchanged content source is not sent on every update.
+        if resource == 'hosts':
+            _hoist_host_content_facet(current_entity)
+
         self.record_before(resource, _flatten_entity(current_entity, foreman_spec))
 
         if state == 'present_with_defaults':
@@ -1070,6 +1075,9 @@ class ForemanAnsibleModule(AnsibleModule):
                 updated_entity = self._delete_entity(resource, current_entity, params)
         else:
             self.fail_json(msg='Not a valid state: {0}'.format(state))
+
+        if resource == 'hosts':
+            _hoist_host_content_facet(updated_entity)
 
         self.record_after(resource, _flatten_entity(updated_entity, foreman_spec))
         self.record_after_full(resource, updated_entity)
@@ -1173,18 +1181,20 @@ class ForemanAnsibleModule(AnsibleModule):
                 old_value = sorted(old_value, key=operator.itemgetter(sort_key))
             if new_value != old_value:
                 payload[key] = value
-        # workaround to ensure LCE and CV are always sent together, even if only one changed
-        # using the values from the existing entity, so the user doesn't need to pass it in their playbook
-        # Uses .get() because newer Katello versions may not include these fields in the API response
+        # Katello rejects host updates that leave content_view_id and
+        # lifecycle_environment_id unpaired. Servers that removed those
+        # parameters no longer have that check.
         if resource == 'hosts':
-            if 'content_view_id' in payload and 'lifecycle_environment_id' not in payload:
-                lce_id = current_flat_entity.get('lifecycle_environment_id')
-                if lce_id is not None:
-                    payload['lifecycle_environment_id'] = lce_id
-            elif 'lifecycle_environment_id' in payload and 'content_view_id' not in payload:
-                cv_id = current_flat_entity.get('content_view_id')
-                if cv_id is not None:
-                    payload['content_view_id'] = cv_id
+            _filtered, unsupported = self.foremanapi.validate_payload('hosts', 'update', {'content_view_id': 1})
+            if 'content_view_id' not in unsupported:
+                hostgroup = None
+                hostgroup_id = payload.get('hostgroup_id')
+                user_set_pair = 'content_view_id' in desired_entity and 'lifecycle_environment_id' in desired_entity
+                both_present = 'content_view_id' in payload and 'lifecycle_environment_id' in payload
+                one_sided = ('content_view_id' in payload) != ('lifecycle_environment_id' in payload)
+                if hostgroup_id is not None and not user_set_pair and not both_present and not one_sided:
+                    hostgroup = self.show_resource('hostgroups', hostgroup_id)
+                _ensure_host_cv_lce_pair(payload, desired_entity, current_flat_entity, current_entity, hostgroup)
         elif resource == 'activation_keys':
             if 'content_view_id' in payload and 'environment_id' not in payload:
                 env_id = current_flat_entity.get('environment_id')
@@ -1701,6 +1711,162 @@ class KatelloContentImportBaseModule(KatelloAnsibleModule):
         endpoint = 'content_imports'
         task = self.resource_action(endpoint, self.import_action, payload)
         self.exit_json(task=task)
+
+
+_HOST_CONTENT_FACET_KEYS = (
+    'content_source_id',
+    'kickstart_repository_id',
+)
+
+
+def _id_from_named(value):
+    if isinstance(value, dict):
+        return value.get('id')
+    return None
+
+
+def _single_content_view_environment(entity):
+    if not isinstance(entity, dict):
+        return None
+    facet = entity.get('content_facet_attributes')
+    if not isinstance(facet, dict):
+        return None
+    environments = facet.get('content_view_environments') or []
+    if len(environments) == 1 and isinstance(environments[0], dict):
+        return environments[0]
+    return None
+
+
+def _content_view_id_from_entity(entity):
+    if not isinstance(entity, dict):
+        return None
+    cv_id = _id_from_named(entity.get('content_view'))
+    if cv_id is not None:
+        return cv_id
+    facet = entity.get('content_facet_attributes')
+    if isinstance(facet, dict):
+        cv_id = facet.get('content_view_id')
+        if cv_id is None:
+            cv_id = _id_from_named(facet.get('content_view'))
+        if cv_id is not None:
+            return cv_id
+    environment = _single_content_view_environment(entity)
+    if environment is not None:
+        return _id_from_named(environment.get('content_view'))
+    return None
+
+
+def _lifecycle_environment_id_from_entity(entity):
+    if not isinstance(entity, dict):
+        return None
+    lce_id = _id_from_named(entity.get('lifecycle_environment'))
+    if lce_id is not None:
+        return lce_id
+    facet = entity.get('content_facet_attributes')
+    if isinstance(facet, dict):
+        lce_id = facet.get('lifecycle_environment_id')
+        if lce_id is None:
+            lce_id = _id_from_named(facet.get('lifecycle_environment'))
+        if lce_id is not None:
+            return lce_id
+    environment = _single_content_view_environment(entity)
+    if environment is not None:
+        return _id_from_named(environment.get('lifecycle_environment'))
+    return None
+
+
+def _facet_defines(source, id_key, name_key, object_key):
+    if not isinstance(source, dict):
+        return False
+    if source.get(id_key) is not None:
+        return True
+    if source.get(name_key):
+        return True
+    return _id_from_named(source.get(object_key)) is not None
+
+
+def _hostgroup_defines_partial_cve(hostgroup):
+    """True when the hostgroup sets exactly one of content view or lifecycle environment.
+
+    Applying that hostgroup makes Katello reject the host update unless the
+    request already contains both ids.
+    """
+    if not isinstance(hostgroup, dict):
+        return False
+    has_cv = _facet_defines(hostgroup, 'content_view_id', 'content_view_name', 'content_view')
+    has_lce = _facet_defines(hostgroup, 'lifecycle_environment_id', 'lifecycle_environment_name', 'lifecycle_environment')
+    facet = hostgroup.get('content_facet_attributes')
+    if isinstance(facet, dict):
+        has_cv = has_cv or _facet_defines(facet, 'content_view_id', 'content_view_name', 'content_view')
+        has_lce = has_lce or _facet_defines(facet, 'lifecycle_environment_id', 'lifecycle_environment_name', 'lifecycle_environment')
+    return has_cv != has_lce
+
+
+def _hoist_host_content_facet(entity):
+    """Copy nested content-facet entities onto the host.
+
+    Katello returns ``content_source`` inside ``content_facet_attributes``.
+    The update diff only sees top-level entities, so a missing ``content_source``
+    is treated as a change on every run that sets it.
+    """
+    if not isinstance(entity, dict):
+        return entity
+    facet = entity.get('content_facet_attributes')
+    if not isinstance(facet, dict):
+        return entity
+    for key in ('content_view', 'lifecycle_environment', 'content_source', 'kickstart_repository'):
+        if not isinstance(entity.get(key), dict) and isinstance(facet.get(key), dict):
+            entity[key] = facet[key]
+    return entity
+
+
+def _ensure_host_cv_lce_pair(payload, desired_flat, current_flat, current_entity=None, hostgroup=None):
+    """Send content_view_id and lifecycle_environment_id together on host updates.
+
+    Katello's ``check_cve_attributes`` rejects a payload that contains only one
+    of the two ids. That happens when:
+
+    * the playbook sets both, but the unchanged one is dropped from the diff
+    * a hostgroup that defines only one of them is applied in the same update
+
+    A content source change by itself is accepted. A hostgroup that defines
+    both ids is left to Katello's normal inheritance.
+    """
+    if not isinstance(payload, dict) or 'content_view_environment_ids' in payload:
+        return payload
+    if 'content_view_id' in payload and 'lifecycle_environment_id' in payload:
+        return payload
+
+    desired_flat = desired_flat or {}
+    current_flat = current_flat or {}
+    user_cv = 'content_view_id' in desired_flat
+    user_lce = 'lifecycle_environment_id' in desired_flat
+
+    def pick(key, resolver):
+        if key in desired_flat and desired_flat.get(key) is not None:
+            return desired_flat.get(key)
+        if current_flat.get(key) is not None:
+            return current_flat.get(key)
+        return resolver(current_entity)
+
+    cv_id = pick('content_view_id', _content_view_id_from_entity)
+    lce_id = pick('lifecycle_environment_id', _lifecycle_environment_id_from_entity)
+
+    touches_facet = any(key in payload for key in _HOST_CONTENT_FACET_KEYS)
+    one_sided = ('content_view_id' in payload) != ('lifecycle_environment_id' in payload)
+    hostgroup_in_payload = payload.get('hostgroup_id') is not None
+
+    include = one_sided or (user_cv and user_lce and (touches_facet or hostgroup_in_payload))
+    if not include and hostgroup_in_payload and _hostgroup_defines_partial_cve(hostgroup):
+        include = True
+    if not include:
+        return payload
+
+    if 'content_view_id' not in payload and cv_id is not None:
+        payload['content_view_id'] = cv_id
+    if 'lifecycle_environment_id' not in payload and lce_id is not None:
+        payload['lifecycle_environment_id'] = lce_id
+    return payload
 
 
 def _foreman_spec_helper(spec):
