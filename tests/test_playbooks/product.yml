@@ -33,7 +33,9 @@
   vars_files:
     - vars/server.yml
   tasks:
-    - name: 'Test product'
+    - name: 'Test product with an empty label'
+      vars:
+        product_label: ''
       block:
         - include_tasks: tasks/product.yml
           vars:
