@@ -112,6 +112,14 @@ options:
           - default
         type: str
         required: true
+  return_repository_sets:
+    description:
+      - Return the repository-set records reported by Katello for the activation key.
+      - In check mode, records for an existing key reflect its saved state, not planned changes.
+      - Enabling this option performs an additional API request unless the data was already fetched for I(content_overrides).
+    type: bool
+    default: false
+    version_added: 5.13.0
   auto_attach:
     description:
       - Set Auto-Attach on or off
@@ -210,6 +218,16 @@ EXAMPLES = '''
     auto_attach: false
     release_version: 9
     service_level: Standard
+
+- name: "Read repository sets associated with an activation key"
+  theforeman.foreman.activation_key:
+    username: "admin"
+    password: "changeme"
+    server_url: "https://foreman.example.com"
+    name: "Clients"
+    organization: "Default Organization"
+    return_repository_sets: true
+  register: activation_key
 '''
 
 RETURN = '''
@@ -222,6 +240,14 @@ entity:
       description: List of activation keys.
       type: list
       elements: dict
+repository_sets:
+  description:
+    - Repository-set records returned by Katello for the activation key, including the repository state and any override reported by Katello.
+    - Empty when there is no persisted activation key to query.
+    - Returned only when I(return_repository_sets=true).
+  returned: success and I(return_repository_sets=true)
+  type: list
+  elements: dict
 '''
 
 from ansible_collections.theforeman.foreman.plugins.module_utils.foreman_helper import KatelloEntityAnsibleModule, PER_PAGE
@@ -243,7 +269,26 @@ def override_to_boolnone(override):
 
 
 class KatelloActivationKeyModule(KatelloEntityAnsibleModule):
-    pass
+    def __init__(self, **kwargs):
+        self.repository_sets = None
+        super(KatelloActivationKeyModule, self).__init__(**kwargs)
+
+    def fetch_repository_sets(self, activation_key):
+        return self.resource_action(
+            'activation_keys',
+            'product_content',
+            params={
+                'id': activation_key['id'],
+                'content_access_mode_all': True,
+                'per_page': PER_PAGE,
+            },
+            ignore_check_mode=True,
+        )['results']
+
+    def exit_json(self, **kwargs):
+        if self.repository_sets is not None:
+            kwargs['repository_sets'] = self.repository_sets
+        super(KatelloActivationKeyModule, self).exit_json(**kwargs)
 
 
 def main():
@@ -282,6 +327,7 @@ def main():
                 label=dict(required=True),
                 override=dict(required=True, choices=['enabled', 'disabled', 'default']),
             )),
+            return_repository_sets=dict(type='bool', default=False),
             state=dict(default='present', choices=['present', 'present_with_defaults', 'absent', 'copied']),
         ),
         required_if=[
@@ -293,11 +339,14 @@ def main():
     with module.api_connection():
         entity = module.lookup_entity('entity')
         scope = module.scope_for('organization')
+        return_repository_sets = module.foreman_params.pop('return_repository_sets')
 
         if module.state == 'copied':
             new_entity = module.find_resource_by_name('activation_keys', name=module.foreman_params['new_name'], params=scope, failsafe=True)
             if new_entity is not None:
                 module.warn("Activation Key '{0}' already exists.".format(module.foreman_params['new_name']))
+                if return_repository_sets:
+                    module.repository_sets = module.fetch_repository_sets(new_entity)
                 module.exit_json()
 
         subscriptions = module.foreman_params.pop('subscriptions', None)
@@ -365,6 +414,7 @@ def main():
                 module.foreman_params["content_view_environments"] = sorted(list(desired_content_view_environments))
 
         activation_key = module.run()
+        product_content = None
 
         # only update subscriptions of newly created or updated AKs
         # copied keys inherit the subscriptions of the origin, so one would not have to specify them again
@@ -484,6 +534,14 @@ def main():
                             'host_collection_ids': list(ids_to_add),
                         }
                         module.resource_action('activation_keys', 'add_host_collections', payload)
+
+        if return_repository_sets:
+            module.repository_sets = []
+            if activation_key and activation_key['id'] != -1:
+                if product_content is None or module.changed:
+                    module.repository_sets = module.fetch_repository_sets(activation_key)
+                else:
+                    module.repository_sets = product_content['results']
 
 
 if __name__ == '__main__':
