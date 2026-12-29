@@ -89,7 +89,7 @@ options:
   content_access_mode:
     description:
       - Content Access Mode of the Subscription Manifest.
-      - Setting I(content_access_mode=org_enviroment) enables Simple Content Access.
+      - Setting I(content_access_mode=org_environment) enables Simple Content Access.
     type: str
     choices:
       - org_environment
